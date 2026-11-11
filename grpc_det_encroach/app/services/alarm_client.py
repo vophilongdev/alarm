@@ -49,6 +49,23 @@ def _svc_types(cam: dict) -> list:
     return raw if isinstance(raw, list) else []
 
 
+def _normalize_codec(raw: str) -> str:
+    """Chuẩn hoá video_codec từ CMS API hoặc env.
+    Trả về 'h264', 'h265', hoặc 'auto'.
+    """
+    if not raw:
+        return "auto"
+    s = str(raw).strip()
+    if s.lower() in ("none", "auto", "null", ""):
+        return "auto"
+    upper = s.upper()
+    if upper in ("H264", "AVC", "H.264", "MPEG-4 AVC"):
+        return "h264"
+    if upper in ("H265", "HEVC", "H.265", "MPEG-4 HEVC"):
+        return "h265"
+    return "auto"
+
+
 def _fetch_rules_map() -> dict:
     """Lấy danh sách /api/rules để tự động ghép parameter.zone nếu cam.parameter là null."""
     try:
@@ -58,16 +75,19 @@ def _fetch_rules_map() -> dict:
         rules_map = {}
         for rule in resp.json().get("data", []):
             rule_type = rule.get("type") or "encroach"
+            rule_sids = rule.get("stream_ids") or []
             for flt in rule.get("filters", []):
-                sid = flt.get("stream_id")
+                flt_sid = flt.get("stream_id")
                 cond = flt.get("condition")
                 status = flt.get("status", 1)
-                if sid and cond:
-                    if sid not in rules_map:
-                        rules_map[sid] = {}
-                    rules_map[sid][rule_type] = {"status": status, "zone": cond}
-                    if rule_type == "encroach":
-                        rules_map[sid]["sidewalk_occupation"] = {"status": status, "zone": cond}
+                sids = [flt_sid] if flt_sid else rule_sids
+                for sid in sids:
+                    if sid and cond:
+                        if sid not in rules_map:
+                            rules_map[sid] = {}
+                        rules_map[sid][rule_type] = {"status": status, "zone": cond}
+                        if rule_type == "encroach":
+                            rules_map[sid]["sidewalk_occupation"] = {"status": status, "zone": cond}
         return rules_map
     except Exception as e:
         logger.warning("Không thể lấy /api/rules: %s", e)
@@ -77,8 +97,9 @@ def _fetch_rules_map() -> dict:
 def get_cameras() -> list:
     """
     Lấy camera của service lấn chiếm.
-    Camera được khởi tạo theo service_type của license_key: chỉ giữ camera
-    có license_key và service_type chứa settings.SERVICE_TYPE.
+    Lọc camera theo service_type (chứa settings.SERVICE_TYPE).
+    Nếu settings.REQUIRE_LICENSE_KEY=True thì yêu cầu có license_key.
+    Bổ sung trường codec (chuẩn hoá video_codec) theo tham khảo TuanAnRebuild.
     """
     url = f"{settings.BASE_URL.rstrip('/')}/api/cameras"
     resp = _session.get(url, headers=_headers(), verify=False, timeout=(10.0, 20.0))
@@ -91,7 +112,7 @@ def get_cameras() -> list:
         license_key = cam.get("license_key") or []
         if isinstance(license_key, str):
             license_key = [license_key]
-        if not license_key:
+        if settings.REQUIRE_LICENSE_KEY and not license_key:
             continue
         target_types = set(t.strip() for t in settings.SERVICE_TYPE.split(",") if t.strip())
         cam_types = set(_svc_types(cam))
@@ -102,6 +123,9 @@ def get_cameras() -> list:
         param = cam.get("parameter") or {}
         rules_param = rules_map.get(cid) or {}
         final_param = {**rules_param, **param} if param else rules_param
+
+        raw_codec = cam.get("video_codec") or cam.get("codec") or getattr(settings, "VIDEO_CODEC", "auto")
+        codec = _normalize_codec(raw_codec)
 
         out.append({
             "id": cam.get("id"),
@@ -118,6 +142,8 @@ def get_cameras() -> list:
             "storage_channel": cam.get("storage_channel"),
             "use_sdk": cam.get("use_sdk", 0),
             "manufacturer": cam.get("manufacturer") or "dahua",
+            "video_codec": cam.get("video_codec"),
+            "codec": codec,
         })
 
     logger.info("Tìm thấy %d camera cho service_type=%s", len(out), settings.SERVICE_TYPE)

@@ -21,17 +21,29 @@ logger = logging.getLogger(__name__)
 
 def parse_roi(points, frame_w: int, frame_h: int):
     """
-    points: list (x, y) từ UI. Toạ độ chuẩn hoá (<=1.0) hoặc pixel.
+    points: list (x, y) hoặc [[x, y], ...] hoặc list dict/protobuf từ UI/CMS.
+    Toạ độ chuẩn hoá (<=1.0) hoặc pixel.
     Trả contour int32 cho pointPolygonTest, hoặc None nếu ROI không hợp lệ.
     """
     if not points or len(points) < 3:
         return None
 
-    vals = [c for p in points for c in (p[0], p[1])]
+    cleaned = []
+    for p in points:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            cleaned.append((float(p[0]), float(p[1])))
+        elif isinstance(p, dict) and "x" in p and "y" in p:
+            cleaned.append((float(p["x"]), float(p["y"])))
+        elif hasattr(p, "x") and hasattr(p, "y"):
+            cleaned.append((float(p.x), float(p.y)))
+    if len(cleaned) < 3:
+        return None
+
+    vals = [c for p in cleaned for c in (p[0], p[1])]
     normalized = all(0.0 <= v <= 1.0 for v in vals)
 
     pts = []
-    for x, y in points:
+    for x, y in cleaned:
         if normalized:
             pts.append([int(round(x * frame_w)), int(round(y * frame_h))])
         else:

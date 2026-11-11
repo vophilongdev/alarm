@@ -1,13 +1,14 @@
 """
 stream_runner.py — Luồng đọc RTSP camera và chạy YOLO detect lấn chiếm tự động.
 """
+import json
 import logging
 import threading
 import time
 import cv2
 
 from core.settings import settings
-from services.alarm_client import create_alarm, patch_camera
+from services.alarm_client import create_alarm, patch_camera, _normalize_codec
 from services.camera_registry import registry
 from services.encroach_tracker import get_tracker, parse_roi
 from services.yolo_model import detect_frame
@@ -37,7 +38,12 @@ def get_rtsp_url(cam: dict) -> str:
     return ""
 
 
-def get_zone_from_param(param: dict) -> list:
+def get_zone_from_param(param) -> list:
+    if isinstance(param, str):
+        try:
+            param = json.loads(param)
+        except Exception:
+            return []
     if not isinstance(param, dict):
         return []
     for k in ("encroach", "sidewalk_occupation", "region"):
@@ -76,13 +82,16 @@ class CameraWorkerThread(threading.Thread):
                 storage_password = cam.get("storage_password") or ""
                 storage_channel = cam.get("storage_channel") or 1
 
+                raw_codec = cam.get("video_codec") or cam.get("codec") or getattr(settings, "VIDEO_CODEC", "auto")
+                codec = _normalize_codec(raw_codec)
+
                 if not storage_url:
                     logger.warning("[%s] use_sdk=1 nhưng không có storage_url hợp lệ", self.cam_id)
                     time.sleep(5)
                     continue
 
-                logger.info("[%s] 🎥 Bắt đầu luồng SDK (%s) cho camera: %s:%s (channel=%s)",
-                            self.cam_id, manufacturer, storage_url, storage_port, storage_channel)
+                logger.info("[%s] 🎥 Bắt đầu luồng SDK (%s, codec=%s) cho camera: %s:%s (channel=%s)",
+                            self.cam_id, manufacturer, codec, storage_url, storage_port, storage_channel)
 
                 viewer = None
                 try:
@@ -94,7 +103,7 @@ class CameraWorkerThread(threading.Thread):
                             viewer.start_stream(int(storage_channel), 0)
                     else:
                         from services.sdk.dha_sdk_realplay import DahuaCameraViewer
-                        viewer = DahuaCameraViewer()
+                        viewer = DahuaCameraViewer(codec=codec)
                         connected = viewer.connect(storage_url, int(storage_port), storage_username, storage_password)
                         if connected:
                             ch = int(storage_channel) - 1 if int(storage_channel) > 0 else 0
@@ -115,12 +124,17 @@ class CameraWorkerThread(threading.Thread):
                 logger.info("[%s] ✅ Đã kết nối SDK camera thành công: %s:%s", self.cam_id, storage_url, storage_port)
                 patch_camera(self.cam_id, 1)
                 last_frame_time = 0.0
+                last_frame_recv_time = time.monotonic()
 
                 while not self.stopped.is_set() and getattr(viewer, "is_playing", True):
                     frame = viewer.get_frame()
                     if frame is None:
+                        if time.monotonic() - last_frame_recv_time > 25.0:
+                            logger.warning("[%s] ⚠️ Không nhận được frame SDK trong 25s, kết nối lại...", self.cam_id)
+                            break
                         time.sleep(0.05)
                         continue
+                    last_frame_recv_time = time.monotonic()
 
                     now = time.monotonic()
                     if now - last_frame_time < 0.5:  # Giới hạn ~2 FPS cho GPU
@@ -150,6 +164,12 @@ class CameraWorkerThread(threading.Thread):
 
                     tracker = get_tracker(self.cam_id)
                     results, alarm_ids = tracker.update(formatted_dets, roi_contour)
+
+                    self.frame_idx = getattr(self, "frame_idx", 0) + 1
+                    if self.frame_idx % 30 == 0:
+                        in_roi_count = sum(1 for r in results if r["in_roi"])
+                        logger.info("[%s] [HEARTBEAT] frames=%d detected=%d tracked=%d in_roi=%d",
+                                    self.cam_id, self.frame_idx, len(formatted_dets), len(results), in_roi_count)
 
                     if alarm_ids:
                         logger.info("🚨 [%s] KÍCH HOẠT CẢNH BÁO LẤN CHIẾM (SDK)! (tracks=%s)", self.cam_id, alarm_ids)
@@ -216,6 +236,12 @@ class CameraWorkerThread(threading.Thread):
 
                     tracker = get_tracker(self.cam_id)
                     results, alarm_ids = tracker.update(formatted_dets, roi_contour)
+
+                    self.frame_idx = getattr(self, "frame_idx", 0) + 1
+                    if self.frame_idx % 30 == 0:
+                        in_roi_count = sum(1 for r in results if r["in_roi"])
+                        logger.info("[%s] [HEARTBEAT] frames=%d detected=%d tracked=%d in_roi=%d",
+                                    self.cam_id, self.frame_idx, len(formatted_dets), len(results), in_roi_count)
 
                     if alarm_ids:
                         logger.info("🚨 [%s] KÍCH HOẠT CẢNH BÁO LẤN CHIẾM! (tracks=%s)", self.cam_id, alarm_ids)

@@ -29,7 +29,8 @@ class Settings:
 
     # Inference
     USE_TENSORRT = os.getenv("USE_TENSORRT", "true").lower() in ("true", "1", "yes")
-    CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", 0.2))
+    DEVICE = os.getenv("DEVICE", "auto")
+    CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", 0.35))
     EXPORT_DYNAMIC_BATCH = os.getenv("EXPORT_DYNAMIC_BATCH", "true").lower() in ("true", "1", "yes")
 
     # Classes — best.pt xuất từ dataset Lan_chiem3 (roboflow) với tên class placeholder
@@ -42,10 +43,13 @@ class Settings:
     BASE_URL = os.getenv("BASE_URL_API", "")
     SESSION_KEY = os.getenv("SESSION_KEY", "")
 
-    # Camera được khởi tạo theo service_type của license_key. Service này chỉ
-    # mở khi có camera mang service_type dưới đây kèm license_key hợp lệ.
-    SERVICE_TYPE = os.getenv("SERVICE_TYPE", "encroach")
+    # Camera & Service
+    SERVICE_TYPE = os.getenv("SERVICE_TYPE", "sidewalk_occupation,encroach")
     POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", 20))
+    REQUIRE_LICENSE_KEY = os.getenv("REQUIRE_LICENSE_KEY", "false").lower() in ("true", "1", "yes")
+
+    # Video Codec: auto / h264 / h265
+    VIDEO_CODEC = os.getenv("VIDEO_CODEC", "auto")
 
     # Alarm
     ALARM_TYPE = os.getenv("ALARM_TYPE", "encroach")

@@ -26,20 +26,26 @@ from core.settings import settings
 
 def init_yolo():
     """
-    Init YOLO model with 3-layer strategy:
-      1) GPU + USE_TENSORRT: load existing TRT engine, else export from .pt (on THIS GPU) then load.
-      2) Export/load failure → fall back to PyTorch .pt on GPU.
-      3) No GPU → PyTorch .pt on CPU.
+    Init YOLO model with 3-layer resilient strategy:
+      1) GPU + USE_TENSORRT: load TRT engine and verify with dummy forward pass.
+      2) Export/load/warmup failure → fall back to PyTorch .pt on GPU (verified with forward pass).
+      3) GPU OOM or device="cpu" → fall back safely to PyTorch .pt on CPU.
     Returns: (model, device, model_is_pt)
     """
     engine_path = settings.MODEL_ENGINE
     pt_path = settings.MODEL_PT
     os.makedirs(os.path.dirname(engine_path), exist_ok=True)
 
-    device = 0 if torch.cuda.is_available() else "cpu"
-    print(f"[YOLO] device: {device} | USE_TENSORRT: {settings.USE_TENSORRT} | "
-          f"engine: {engine_path}")
+    requested_device = str(getattr(settings, "DEVICE", "auto")).lower()
+    if requested_device == "cpu":
+        device = "cpu"
+    else:
+        device = 0 if torch.cuda.is_available() else "cpu"
 
+    print(f"[YOLO] requested_device: {requested_device} | resolved device: {device} | "
+          f"USE_TENSORRT: {settings.USE_TENSORRT} | engine: {engine_path}")
+
+    dummy = np.zeros((640, 640, 3), dtype=np.uint8)
     net = None
     model_is_pt = False
 
@@ -47,12 +53,15 @@ def init_yolo():
         if os.path.isfile(engine_path):
             try:
                 print("[YOLO] Loading TensorRT engine...")
-                net = YOLO(engine_path)
-                print("✅ Loaded TensorRT engine.")
+                trt_model = YOLO(engine_path)
+                # Warmup test to ensure GPU memory allocation succeeds
+                trt_model.predict(source=dummy, device=device, verbose=False)
+                net = trt_model
+                print("✅ Loaded and verified TensorRT engine.")
             except Exception as e:
-                print(f"⚠️  Failed to load engine: {e}")
-        else:
-            print("⚠️  No TensorRT engine file found.")
+                print(f"⚠️ Failed to load/warmup engine ({e}). Will try exporting or PyTorch fallback...")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         if net is None and os.path.isfile(pt_path):
             try:
@@ -67,20 +76,41 @@ def init_yolo():
                     shutil.move(exported_path, engine_path)
                     print(f"[YOLO] Moved engine to: {engine_path}")
 
-                net = YOLO(engine_path)
-                print("✅ Exported & loaded new TensorRT engine.")
+                trt_model = YOLO(engine_path)
+                trt_model.predict(source=dummy, device=device, verbose=False)
+                net = trt_model
+                print("✅ Exported, loaded & verified new TensorRT engine.")
             except Exception as e:
-                print(f"⚠️  Export/load engine failed: {e}")
+                print(f"⚠️ Export/warmup engine failed: {e}")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     if net is None:
         if not os.path.isfile(pt_path):
             raise FileNotFoundError(f"Không tìm thấy {pt_path}")
-        print(f"[YOLO] Loading PyTorch .pt model from {pt_path}...")
-        net = YOLO(pt_path)
-        model_is_pt = True
+
         if device != "cpu":
-            net.to(device)
-        print("✅ Loaded PyTorch .pt model.")
+            try:
+                print(f"[YOLO] Trying PyTorch .pt model on GPU ({device})...")
+                pt_model = YOLO(pt_path)
+                pt_model.to(device)
+                pt_model(dummy, device=device, verbose=False)
+                net = pt_model
+                model_is_pt = True
+                print("✅ Loaded and verified PyTorch .pt model on GPU.")
+            except Exception as e:
+                print(f"⚠️ PyTorch on GPU failed ({e}). Falling back to CPU...")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                device = "cpu"
+
+        if net is None or device == "cpu":
+            print(f"[YOLO] Loading PyTorch .pt model on CPU from {pt_path}...")
+            net = YOLO(pt_path)
+            model_is_pt = True
+            device = "cpu"
+            net(dummy, device="cpu", verbose=False)
+            print("✅ Loaded PyTorch .pt model on CPU.")
 
     return net, device, model_is_pt
 
@@ -128,10 +158,18 @@ def detect_frame(model, device, model_is_pt, img_resized, orig_w, orig_h,
     item = {"img": img_resized, "orig_w": orig_w, "orig_h": orig_h,
             "allowed_classes": allowed_classes}
 
-    if model_is_pt:
-        results = model(img_resized, device=device, verbose=False)[0]
-    else:
-        results = model.predict(source=img_resized, device=device, verbose=False)[0]
+    try:
+        if model_is_pt:
+            results = model(img_resized, device=device, verbose=False)[0]
+        else:
+            results = model.predict(source=img_resized, device=device, verbose=False)[0]
+    except Exception as exc:
+        if device != "cpu":
+            print(f"⚠️ [YOLO FALLBACK CPU] GPU inference failed ({exc}). Retrying on CPU...")
+            results = model(img_resized, device="cpu", verbose=False)[0]
+        else:
+            raise exc
+
     return _parse_boxes(results, item, conf_thresh)
 
 

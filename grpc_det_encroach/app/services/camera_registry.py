@@ -45,10 +45,10 @@ class CameraRegistry:
             self._cameras = allowed
 
         for cid in added:
-            logger.info("Mở camera %s (%s) license_key=%d key(s)",
-                        cid, allowed[cid].get("name"), len(allowed[cid]["license_key"]))
+            logger.info("Mở camera %s (%s) codec=%s license_key=%d key(s)",
+                        cid, allowed[cid].get("name"), allowed[cid].get("codec"), len(allowed[cid].get("license_key") or []))
         for cid in removed:
-            logger.info("Đóng camera %s: hết license_key hoặc service_type", cid)
+            logger.info("Đóng camera %s: ngừng hoặc hết service_type", cid)
 
         self._ready.set()
         return len(allowed)
