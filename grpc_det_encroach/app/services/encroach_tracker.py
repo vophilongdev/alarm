@@ -183,12 +183,27 @@ class EncroachTracker:
 
     @staticmethod
     def _in_roi(bbox, roi_contour) -> bool:
-        """Không có ROI thì không có lấn chiếm — vùng cấm do UI quyết định."""
+        """
+        Kiểm tra vật thể có nằm trong ROI hay không.
+        Kiểm tra cả tâm (cx, cy), điểm chân tiếp đất (cx, y2),
+        và điểm đáy 90% (y1 + 0.9 * h) để nhận diện chính xác các vật thể cao (xe, quầy, bạt, dù).
+        """
         if roi_contour is None:
             return False
         x1, y1, x2, y2 = bbox
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        return cv2.pointPolygonTest(roi_contour, (float(cx), float(cy)), False) >= 0
+
+        # 1. Tâm bounding box
+        if cv2.pointPolygonTest(roi_contour, (float(cx), float(cy)), False) >= 0:
+            return True
+        # 2. Đáy bounding box (chân tiếp xúc vỉa hè / mặt đất)
+        if cv2.pointPolygonTest(roi_contour, (float(cx), float(y2)), False) >= 0:
+            return True
+        # 3. Điểm gần đáy (90% chiều cao) tránh lệch viền bounding box
+        y_near_bottom = y1 + (y2 - y1) * 0.9
+        if cv2.pointPolygonTest(roi_contour, (float(cx), float(y_near_bottom)), False) >= 0:
+            return True
+        return False
 
     def _prune(self, used: set, now: float):
         for tid in list(self._tracks):

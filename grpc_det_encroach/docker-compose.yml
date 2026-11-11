@@ -5,8 +5,8 @@ services:
     image: harbor.tado.vn/long_dev/grpc-det-encroach:v1.0.0
     container_name: grpc_det_encroach
     volumes:
-      - ./app:/app
       - ./models/encroach_trt:/app/models/yolo/trt
+      - ${DATA_DIR:-/home/tado/data/detect}/alarm:/app/images
     ports:
       - "50060:50060"
     environment:
@@ -31,6 +31,8 @@ services:
       ALARM_TYPE: ${ALARM_TYPE:-encroach}
       ALARM_SOURCE: ${ALARM_SOURCE:-grpc_det_encroach}
       JPEG_QUALITY: ${JPEG_QUALITY:-60}
+      SAVE_IMAGE_DIR: ${SAVE_IMAGE_DIR:-/app/images}
+      SAVE_JPEG_QUALITY: ${SAVE_JPEG_QUALITY:-95}
     gpus: all
     restart: always
     networks:

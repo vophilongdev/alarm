@@ -11,7 +11,9 @@ Các field id / created_at / from_device_* / rule do backend tự sinh.
 """
 import base64
 import logging
+import os
 import threading
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import cv2
@@ -150,14 +152,68 @@ def get_cameras() -> list:
     return out
 
 
+def get_path_frame_uuid(uuid_str: str, base_dir: str = None) -> str:
+    """
+    Tạo đường dẫn phân cấp theo TimeUUID chuẩn CMS/KabeVision:
+    {base_dir}/{cam_last_12}/{iso_date}/{part2}/{part1[:2]}/{part1[2:]}/{part0[:2]}/{uuid_str}.jpg
+    """
+    base_dir = base_dir or getattr(settings, "SAVE_IMAGE_DIR", "/app/images")
+    try:
+        u = uuid.UUID(uuid_str)
+        timestamp = (u.time - 0x01b21dd213814000) / 1e7
+        iso_date = datetime.fromtimestamp(timestamp, timezone.utc).date().isoformat()
+        directories = uuid_str.split("-")[::-1]
+        directories.pop(1)
+        return os.path.join(
+            base_dir,
+            directories[0],
+            iso_date,
+            *directories[1:-2],
+            directories[-2][:2],
+            directories[-2][2:],
+            directories[-1][:2],
+            f"{uuid_str}.jpg",
+        )
+    except Exception:
+        return os.path.join(base_dir, f"{uuid_str}.jpg")
+
+
+def save_image_with_uuid(uuid_str: str, image, quality: int = 95) -> str:
+    """
+    Lưu frame bằng chứng theo TimeUUID để CMS và KabeVision UI có thể truy xuất ảnh.
+    """
+    path = get_path_frame_uuid(uuid_str)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o777, exist_ok=True)
+        success = cv2.imwrite(path, image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if success:
+            logger.info("Đã lưu ảnh cảnh báo vào đĩa: %s", path)
+            return path
+    except Exception as e:
+        logger.warning("Không thể ghi ảnh cảnh báo vào %s: %s", path, e)
+    return None
+
+
 def create_alarm(stream_id: str, attributes: dict = None, frame=None) -> dict:
     """
     POST /api/alarms — báo lấn chiếm.
-    frame: ảnh BGR làm bằng chứng, encode JPEG → image_base64.
+    Lưu ảnh vào ổ đĩa theo TimeUUID (phục vụ UI tìm kiếm) và đính kèm image_base64.
     """
-    import uuid
     attrs = attributes or {}
-    attrs.setdefault("frame_id", str(uuid.uuid4()))
+    frame_id = attrs.get("frame_id")
+    if not frame_id:
+        # Sinh TimeUUID (UUID v1) với node ID từ stream_id để đúng cấu trúc thư mục CMS
+        try:
+            sid_clean = stream_id.replace("-", "")[-12:]
+            node_int = int(sid_clean, 16)
+            frame_id = str(uuid.uuid1(node=node_int))
+        except Exception:
+            frame_id = str(uuid.uuid1())
+        attrs["frame_id"] = frame_id
+
+    # Lưu ảnh bằng chứng đầy đủ lên đĩa cho KabeVision UI
+    if frame is not None:
+        save_image_with_uuid(frame_id, frame, getattr(settings, "SAVE_JPEG_QUALITY", 95))
 
     payload = {
         "stream_id": stream_id,
@@ -172,9 +228,11 @@ def create_alarm(stream_id: str, attributes: dict = None, frame=None) -> dict:
         if w > 1280 or h > 720:
             scale = min(1280 / w, 720 / h)
             nw, nh = int(w * scale), int(h * scale)
-            frame = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+            frame_b64 = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+        else:
+            frame_b64 = frame
 
-        ok, buf = cv2.imencode(".jpg", frame,
+        ok, buf = cv2.imencode(".jpg", frame_b64,
                                [int(cv2.IMWRITE_JPEG_QUALITY), settings.JPEG_QUALITY])
         if ok:
             payload["image_base64"] = base64.b64encode(buf.tobytes()).decode("ascii")
@@ -183,7 +241,7 @@ def create_alarm(stream_id: str, attributes: dict = None, frame=None) -> dict:
     with _LOCK:
         resp = _session.post(url, json=payload, headers=_headers(),
                              verify=False, timeout=(10.0, 20.0))
-    logger.info("STATUS-CREATE-ALARM: %s | stream=%s", resp.status_code, stream_id)
+    logger.info("STATUS-CREATE-ALARM: %s | stream=%s | frame_id=%s", resp.status_code, stream_id, frame_id)
     resp.raise_for_status()
     return resp.json()
 

@@ -24,7 +24,9 @@ ENV GRPC_PORT=50060 \
     ALARM_COOLDOWN=60 \
     ALARM_TYPE=encroach \
     ALARM_SOURCE=grpc_det_encroach \
-    JPEG_QUALITY=60
+    JPEG_QUALITY=60 \
+    SAVE_IMAGE_DIR=/app/images \
+    SAVE_JPEG_QUALITY=95
 
 ARG PORT=50060
 EXPOSE ${PORT}

@@ -55,6 +55,8 @@ class Settings:
     ALARM_TYPE = os.getenv("ALARM_TYPE", "encroach")
     ALARM_SOURCE = os.getenv("ALARM_SOURCE", "grpc_det_encroach")
     JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", 60))
+    SAVE_IMAGE_DIR = os.getenv("SAVE_IMAGE_DIR", "/app/images")
+    SAVE_JPEG_QUALITY = int(os.getenv("SAVE_JPEG_QUALITY", 95))
 
     # Lấn chiếm: quá DWELL_SECONDS giây liên tục trong ROI thì báo
     DWELL_SECONDS = float(os.getenv("DWELL_SECONDS", 10.0))
