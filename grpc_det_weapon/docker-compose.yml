@@ -7,11 +7,13 @@ services:
     volumes:
       - ./app:/app
       - ./models/weapon_trt:/app/models/yolo/trt
+      - ${DATA_DIR:-/home/tado/data/detect}/alarm:/app/images
     ports:
       - "${PORT_HOST:-50062}:${GRPC_PORT:-50061}"
     environment:
       GRPC_PORT: ${GRPC_PORT:-50061}
-      USE_TENSORRT: ${USE_TENSORRT:-true}
+      USE_TENSORRT: ${USE_TENSORRT:-false}
+      DEVICE: ${DEVICE:-auto}
       CONF_THRESHOLD: ${CONF_THRESHOLD:-0.3}
       BATCH_SIZE: ${BATCH_SIZE:-8}
       BATCH_TIMEOUT_MS: ${BATCH_TIMEOUT_MS:-10}
@@ -27,10 +29,14 @@ services:
       # Cổng license: chỉ mở cho camera khởi tạo với service_type này + license_key
       SERVICE_TYPE: ${SERVICE_TYPE:-weapon,weapon_detection}
       POLL_INTERVAL: ${POLL_INTERVAL:-20}
+      REQUIRE_LICENSE_KEY: ${REQUIRE_LICENSE_KEY:-false}
+      VIDEO_CODEC: ${VIDEO_CODEC:-auto}
       ALARM_COOLDOWN: ${ALARM_COOLDOWN:-10}
       ALARM_TYPE: ${ALARM_TYPE:-weapon}
       ALARM_SOURCE: ${ALARM_SOURCE:-grpc_det_weapon}
       JPEG_QUALITY: ${JPEG_QUALITY:-60}
+      SAVE_IMAGE_DIR: ${SAVE_IMAGE_DIR:-/app/images}
+      SAVE_JPEG_QUALITY: ${SAVE_JPEG_QUALITY:-95}
     gpus: all
     restart: always
     networks:
