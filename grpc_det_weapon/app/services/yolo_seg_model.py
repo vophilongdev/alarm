@@ -39,7 +39,11 @@ def init_yolo():
     pt_path = settings.MODEL_PT
     os.makedirs(os.path.dirname(engine_path), exist_ok=True)
 
-    device = 0 if torch.cuda.is_available() else "cpu"
+    device_setting = str(getattr(settings, "DEVICE", "auto")).lower()
+    if device_setting == "cpu":
+        device = "cpu"
+    else:
+        device = 0 if torch.cuda.is_available() else "cpu"
     print(f"[YOLO-SEG] device: {device} | USE_TENSORRT: {settings.USE_TENSORRT} | "
           f"engine: {engine_path}")
 
