@@ -5,6 +5,7 @@ services:
     image: harbor.tado.vn/long_dev/grpc-det-encroach:v1.0.0
     container_name: grpc_det_encroach
     volumes:
+      - ./app:/app
       - ./models/encroach_trt:/app/models/yolo/trt
       - ${DATA_DIR:-/home/tado/data/detect}/alarm:/app/images
     ports:
