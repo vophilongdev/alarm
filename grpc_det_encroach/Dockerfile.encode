@@ -1,0 +1,42 @@
+# Dockerfile.encode — Multi-stage encoded Cython build for grpc-det-encroach
+FROM core-ai-builder:cu121-trt10 AS builder
+
+WORKDIR /build
+COPY app/ /build/app/
+COPY compile_cython.py /build/
+
+RUN python3 /build/compile_cython.py /build/app && rm -f /build/compile_cython.py
+
+# Production runtime image
+FROM core-ai-base:cu121-trt10
+
+WORKDIR /app
+COPY --from=builder /build/app/ /app/
+
+# Đóng gói ENV mặc định trực tiếp vào Image
+ENV NVIDIA_DRIVER_CAPABILITIES=all \
+    GRPC_PORT=50060 \
+    USE_TENSORRT=true \
+    DEVICE=auto \
+    FORCE_CPU_DECODE=false \
+    TARGET_FPS=2.0 \
+    DECODE_MAX_DIM=1280 \
+    CONF_THRESHOLD=0.35 \
+    BATCH_SIZE=8 \
+    BATCH_TIMEOUT_MS=10 \
+    BASE_URL_API=https://api-dev.tado.vn \
+    SESSION_KEY=359c8b594fe339f1d7b8337ad22f4ac1 \
+    SERVICE_TYPE=sidewalk_occupation,encroach \
+    POLL_INTERVAL=20 \
+    REQUIRE_LICENSE_KEY=false \
+    VIDEO_CODEC=auto \
+    DWELL_SECONDS=10 \
+    ALARM_COOLDOWN=60 \
+    ALARM_TYPE=encroach \
+    ALARM_SOURCE=grpc_det_encroach \
+    JPEG_QUALITY=60
+
+ARG PORT=50060
+EXPOSE ${PORT}
+CMD ["python3", "server.py"]
+

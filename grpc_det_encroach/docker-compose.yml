@@ -1,16 +1,16 @@
 # Chạy đơn lẻ service này: docker compose up -d --build
 services:
   detector:
-    build: .
-    image: harbor.tado.vn/long_dev/grpc-det-encroach:v1.0.0
+    image: harbor.tado.vn/long_dev/grpc-det-encroach:encode
     container_name: grpc_det_encroach
     volumes:
-      - ./app:/app
+      # - ./app:/app  # Bỏ mount code thô khi dùng bản mã hóa (.so)
+      - ./app/models/yolo/pytorch:/app/models/yolo/pytorch
       - ./models/encroach_trt:/app/models/yolo/trt
-      - ${DATA_DIR:-/home/tado/data/detect}/alarm:/app/images
     ports:
       - "50060:50060"
     environment:
+      NVIDIA_DRIVER_CAPABILITIES: "all"
       GRPC_PORT: 50060
       USE_TENSORRT: ${USE_TENSORRT:-true}
       DEVICE: ${DEVICE:-auto}
@@ -26,14 +26,19 @@ services:
       POLL_INTERVAL: ${POLL_INTERVAL:-20}
       REQUIRE_LICENSE_KEY: ${REQUIRE_LICENSE_KEY:-false}
       VIDEO_CODEC: ${VIDEO_CODEC:-auto}
-      # Lấn chiếm quá 10 giây trong ROI thì báo
+      FORCE_CPU_DECODE: ${FORCE_CPU_DECODE:-false}
+      TARGET_FPS: ${TARGET_FPS:-2.0}
+      DECODE_MAX_DIM: ${DECODE_MAX_DIM:-1280}
+      # Kiểm tra định kỳ 60s/lần, gom toàn bộ đối tượng nằm trong ROI >= 10s
+      CHECK_INTERVAL: ${CHECK_INTERVAL:-60}
       DWELL_SECONDS: ${DWELL_SECONDS:-10}
       ALARM_COOLDOWN: ${ALARM_COOLDOWN:-60}
       ALARM_TYPE: ${ALARM_TYPE:-encroach}
       ALARM_SOURCE: ${ALARM_SOURCE:-grpc_det_encroach}
       JPEG_QUALITY: ${JPEG_QUALITY:-60}
-      SAVE_IMAGE_DIR: ${SAVE_IMAGE_DIR:-/app/images}
-      SAVE_JPEG_QUALITY: ${SAVE_JPEG_QUALITY:-95}
+      NMS_IOU_THRESHOLD: ${NMS_IOU_THRESHOLD:-0.45}
+      DEDUP_IOM_THRESHOLD: ${DEDUP_IOM_THRESHOLD:-0.75}
+      OUT_ROI_GRACE_FRAMES: ${OUT_ROI_GRACE_FRAMES:-4}
     gpus: all
     restart: always
     networks:

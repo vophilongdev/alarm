@@ -7,8 +7,12 @@ WORKDIR /app
 COPY app/ /app/
 
 # Đóng gói ENV mặc định trực tiếp vào Image
-ENV GRPC_PORT=50061 \
+ENV NVIDIA_DRIVER_CAPABILITIES=all \
+    GRPC_PORT=50061 \
     USE_TENSORRT=true \
+    FORCE_CPU_DECODE=false \
+    TARGET_FPS=2.0 \
+    DECODE_MAX_DIM=1280 \
     CONF_THRESHOLD=0.3 \
     BATCH_SIZE=8 \
     BATCH_TIMEOUT_MS=10 \

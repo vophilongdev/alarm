@@ -1,16 +1,11 @@
 """
 yolo_seg_model.py — Unified YOLO-seg inference module for weapon detector.
 
-Khác biệt chính so với yolo_model.py (detection-only) của encroach:
-  - Trả về cả binary mask segmentation cho mỗi đối tượng.
-  - Hỗ trợ TensorRT engine dạng segmentation.
-
-settings.py must define:
-    MODEL_PT          path to .pt weights (fallback + export source)
-    MODEL_ENGINE      path to TensorRT engine (auto-built on the running GPU)
-    CLASS_NAMES       {class_id: name}
-    CONF_THRESHOLD    float confidence threshold
-    EXPORT_DYNAMIC_BATCH  True → TRT engine exported with dynamic batch
+Tối ưu:
+  - TensorRT segmentation engine với task="segment" + warmup verify + fallback an toàn về .pt GPU/CPU.
+  - Lazy mask extraction: chỉ kéo mask GPU→CPU cho các đối tượng thuộc cặp (Person, Weapon)
+    có bounding box giao nhau; giữ nguyên kích thước mask nhỏ (160×160) để weapon_overlap.py
+    xử lý trên vùng crop thay vì resize toàn khung hình lên Full-HD/2K trên CPU.
 """
 import os
 
@@ -29,10 +24,11 @@ from core.settings import settings
 
 def init_yolo():
     """
-    Init YOLO-seg model with 3-layer strategy:
-      1) GPU + USE_TENSORRT: load existing TRT engine, else export from .pt then load.
-      2) Export/load failure → fall back to PyTorch .pt on GPU.
-      3) No GPU → PyTorch .pt on CPU.
+    Init YOLO-seg model with 3-layer resilient strategy:
+      1) GPU + USE_TENSORRT: load TRT engine (task='segment') & verify with warmup pass,
+         else export from .pt, load & verify.
+      2) Export/load/warmup failure → fall back safely to PyTorch .pt on GPU (verified).
+      3) GPU OOM or device="cpu" → fall back safely to PyTorch .pt on CPU.
     Returns: (model, device, model_is_pt)
     """
     engine_path = settings.MODEL_ENGINE
@@ -47,73 +43,104 @@ def init_yolo():
     print(f"[YOLO-SEG] device: {device} | USE_TENSORRT: {settings.USE_TENSORRT} | "
           f"engine: {engine_path}")
 
+    dummy = np.zeros((640, 640, 3), dtype=np.uint8)
     net = None
     model_is_pt = False
 
     if device != "cpu" and settings.USE_TENSORRT:
         if os.path.isfile(engine_path):
             try:
-                print("[YOLO-SEG] Loading TensorRT engine...")
-                net = YOLO(engine_path)
-                print("✅ Loaded TensorRT engine.")
+                print("[YOLO-SEG] Loading TensorRT engine (task='segment')...")
+                trt_model = YOLO(engine_path, task="segment")
+                trt_model.predict(source=dummy, device=device, verbose=False)
+                net = trt_model
+                print("✅ Loaded and verified TensorRT segmentation engine.")
             except Exception as e:
-                print(f"⚠️  Failed to load engine: {e}")
+                print(f"⚠️  Failed to load/warmup TRT engine ({e}). Will try re-exporting or PyTorch fallback...")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         else:
             print("⚠️  No TensorRT engine file found.")
 
         if net is None and os.path.isfile(pt_path):
-            try:
-                dynamic = bool(getattr(settings, "EXPORT_DYNAMIC_BATCH", True))
-                print(f"[YOLO-SEG] Exporting .pt → TensorRT engine "
-                      f"(dynamic={dynamic}, batch=8)...")
-                tmp = YOLO(pt_path)
-                exported_path = tmp.export(format="engine", dynamic=dynamic, batch=8, workspace=1)
-                print(f"[YOLO-SEG] Engine exported to: {exported_path}")
+            # TensorRT 10.8 trên YOLOv8-seg lỗi shapeContext với dynamic spatial dims (-1,-1);
+            # thử fixed-shape FP16 (batch=1, 640x640) an toàn, hoặc dynamic nếu được bật tường minh.
+            export_attempts = []
+            if bool(getattr(settings, "EXPORT_DYNAMIC_BATCH", False)):
+                export_attempts.append({"dynamic": True, "batch": 8, "half": False, "workspace": 1})
+            export_attempts.append({"dynamic": False, "batch": 1, "imgsz": 640, "half": True, "workspace": 1})
 
-                if os.path.isfile(exported_path):
-                    shutil.move(exported_path, engine_path)
-                    print(f"[YOLO-SEG] Moved engine to: {engine_path}")
+            for cfg in export_attempts:
+                tmp = None
+                try:
+                    print(f"[YOLO-SEG] Exporting .pt → TensorRT engine ({cfg})...")
+                    tmp = YOLO(pt_path)
+                    exported_path = tmp.export(format="engine", **cfg)
+                    print(f"[YOLO-SEG] Engine exported to: {exported_path}")
 
-                net = YOLO(engine_path)
-                print("✅ Exported & loaded new TensorRT engine.")
-            except Exception as e:
-                print(f"⚠️  Export/load engine failed: {e}")
-            finally:
-                if 'tmp' in locals():
+                    if os.path.isfile(exported_path):
+                        shutil.move(exported_path, engine_path)
+                        print(f"[YOLO-SEG] Moved engine to: {engine_path}")
+
                     del tmp
-                if device != "cpu":
+                    tmp = None
                     torch.cuda.empty_cache()
+
+                    trt_model = YOLO(engine_path, task="segment")
+                    trt_model.predict(source=dummy, device=device, verbose=False)
+                    net = trt_model
+                    print("✅ Exported, loaded & verified new TensorRT segmentation engine.")
+                    break
+                except Exception as e:
+                    print(f"⚠️  Export/load/warmup TRT engine failed ({cfg}): {e}")
+                finally:
+                    if tmp is not None:
+                        del tmp
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
     if net is None:
         if not os.path.isfile(pt_path):
             raise FileNotFoundError(f"Không tìm thấy {pt_path}")
-        print(f"[YOLO-SEG] Loading PyTorch .pt model from {pt_path}...")
-        net = YOLO(pt_path)
-        model_is_pt = True
         if device != "cpu":
             try:
+                print(f"[YOLO-SEG] Loading PyTorch .pt model on GPU ({device}) from {pt_path}...")
                 torch.cuda.empty_cache()
-                net.to(device)
-                print("✅ Loaded PyTorch .pt model on GPU.")
-            except RuntimeError as oom_err:
-                print(f"⚠️ GPU OOM khi tải PyTorch model ({oom_err}), fallback sang CPU.")
-                torch.cuda.empty_cache()
+                pt_model = YOLO(pt_path)
+                pt_model.to(device)
+                pt_model(dummy, device=device, verbose=False)
+                net = pt_model
+                model_is_pt = True
+                print("✅ Loaded and verified PyTorch .pt model on GPU.")
+            except Exception as oom_err:
+                print(f"⚠️ PyTorch on GPU failed ({oom_err}), falling back to CPU...")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 device = "cpu"
-                net.to(device)
-        else:
+
+        if net is None or device == "cpu":
+            print(f"[YOLO-SEG] Loading PyTorch .pt model on CPU from {pt_path}...")
+            net = YOLO(pt_path)
+            model_is_pt = True
+            device = "cpu"
+            net(dummy, device="cpu", verbose=False)
             print("✅ Loaded PyTorch .pt model on CPU.")
 
     return net, device, model_is_pt
 
 
+def _bbox_intersects(a, b) -> bool:
+    return not (a[0] >= b[2] or b[0] >= a[2] or a[1] >= b[3] or b[1] >= a[3])
+
+
 def _parse_seg_results(results, item, conf_thresh):
     """
-    Extract filtered + rescaled boxes AND binary masks from one ultralytics
-    segmentation result.
+    Extract filtered + rescaled boxes AND lazily extract native-resolution masks ONLY
+    for objects belonging to an intersecting (person, weapon) bounding-box pair.
 
     Returns list of dicts:
-      {x1, y1, x2, y2, class_name, class_id, confidence, mask}
-      mask: np.ndarray uint8 (orig_h, orig_w) — binary mask scaled to original frame size.
+      {x1, y1, x2, y2, class_name, class_id, confidence, mask, frame_shape}
+      mask: np.ndarray float32 (mask_h, mask_w) at native model resolution (~160x160), or None.
     """
     orig_w, orig_h = item["orig_w"], item["orig_h"]
     allowed_classes = item.get("allowed_classes")
@@ -122,12 +149,16 @@ def _parse_seg_results(results, item, conf_thresh):
     scale_y = orig_h / h_rs
 
     class_names = getattr(settings, "CLASS_NAMES", {})
+    person_ids = set(getattr(settings, "PERSON_CLASS_IDS", [0]))
+    weapon_ids = set(getattr(settings, "WEAPON_CLASS_IDS", [1, 2, 3, 4, 5, 6]))
 
-    output = []
-
-    # Trích xuất masks — ultralytics trả masks.data tensor (N, mask_h, mask_w)
     has_masks = (results.masks is not None and results.masks.data is not None
                  and len(results.masks.data) > 0)
+
+    # Bước 1: Chỉ parse boxes (rất nhẹ, chưa kéo mask GPU→CPU)
+    parsed = []
+    persons = []
+    weapons = []
 
     for idx, box in enumerate(results.boxes):
         conf = float(box.conf[0].item() if isinstance(box.conf, torch.Tensor)
@@ -145,26 +176,47 @@ def _parse_seg_results(results, item, conf_thresh):
         x2g = max(0, min(int(xy[2] * scale_x), orig_w - 1))
         y2g = max(0, min(int(xy[3] * scale_y), orig_h - 1))
 
-        # Binary mask: resize từ kích thước model → kích thước ảnh gốc
-        mask = None
-        if has_masks and idx < len(results.masks.data):
-            raw_mask = results.masks.data[idx]
-            if isinstance(raw_mask, torch.Tensor):
-                raw_mask = raw_mask.cpu().numpy()
-            # raw_mask: (mask_h, mask_w) float 0..1 → resize → threshold → uint8
-            mask_resized = cv2.resize(raw_mask.astype(np.float32),
-                                      (orig_w, orig_h),
-                                      interpolation=cv2.INTER_LINEAR)
-            mask = (mask_resized > 0.5).astype(np.uint8)
-
-        output.append({
+        entry = {
+            "_raw_idx": idx,
             "x1": x1g, "y1": y1g, "x2": x2g, "y2": y2g,
             "class_name": class_names.get(cls, "other"),
             "class_id": cls,
             "confidence": conf,
-            "mask": mask,
-        })
-    return output
+            "mask": None,
+            "frame_shape": (orig_h, orig_w),
+        }
+        parsed.append(entry)
+        if cls in person_ids:
+            persons.append(entry)
+        elif cls in weapon_ids:
+            weapons.append(entry)
+
+    # Bước 2: Lazy mask — chỉ kéo mask cỡ nhỏ (160x160) cho các cặp (person, weapon) giao bbox
+    if has_masks and persons and weapons:
+        needed_indices = set()
+        for w in weapons:
+            wb = (w["x1"], w["y1"], w["x2"], w["y2"])
+            for p in persons:
+                pb = (p["x1"], p["y1"], p["x2"], p["y2"])
+                if _bbox_intersects(pb, wb):
+                    needed_indices.add(w["_raw_idx"])
+                    needed_indices.add(p["_raw_idx"])
+
+        if needed_indices:
+            masks_data = results.masks.data
+            n_masks = len(masks_data)
+            for entry in parsed:
+                ridx = entry["_raw_idx"]
+                if ridx in needed_indices and ridx < n_masks:
+                    raw_mask = masks_data[ridx]
+                    if isinstance(raw_mask, torch.Tensor):
+                        raw_mask = raw_mask.detach().cpu().numpy()
+                    entry["mask"] = np.asarray(raw_mask, dtype=np.float32)
+
+    for entry in parsed:
+        entry.pop("_raw_idx", None)
+
+    return parsed
 
 
 def detect_frame_seg(model, device, model_is_pt, img_resized, orig_w, orig_h,
@@ -174,10 +226,18 @@ def detect_frame_seg(model, device, model_is_pt, img_resized, orig_w, orig_h,
     item = {"img": img_resized, "orig_w": orig_w, "orig_h": orig_h,
             "allowed_classes": allowed_classes}
 
-    if model_is_pt:
-        results = model(img_resized, device=device, verbose=False)[0]
-    else:
-        results = model.predict(source=img_resized, device=device, verbose=False)[0]
+    try:
+        if model_is_pt:
+            results = model(img_resized, device=device, conf=conf_thresh, verbose=False)[0]
+        else:
+            results = model.predict(source=img_resized, device=device, conf=conf_thresh, verbose=False)[0]
+    except Exception as exc:
+        if device != "cpu" and model_is_pt:
+            print(f"⚠️ [YOLO-SEG FALLBACK CPU] GPU inference failed ({exc}). Retrying on CPU...")
+            results = model(img_resized, device="cpu", conf=conf_thresh, verbose=False)[0]
+        else:
+            raise
+
     return _parse_seg_results(results, item, conf_thresh)
 
 
@@ -200,9 +260,9 @@ def detect_batch_seg(model, device, model_is_pt, batch_items: list) -> list:
 
     try:
         if model_is_pt:
-            results_list = model(imgs_list, device=device, verbose=False)
+            results_list = model(imgs_list, device=device, conf=conf_thresh, verbose=False)
         else:
-            results_list = model.predict(source=imgs_list, device=device, verbose=False)
+            results_list = model.predict(source=imgs_list, device=device, conf=conf_thresh, verbose=False)
     except Exception as exc:
         print(f"⚠️ [YOLO-SEG BATCH FALLBACK] Engine không hỗ trợ batch>{len(batch_items)} "
               f"({exc}). Chuyển sang xử lý tuần tự...")

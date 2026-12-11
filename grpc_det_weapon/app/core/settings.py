@@ -45,7 +45,7 @@ class Settings:
     USE_TENSORRT = os.getenv("USE_TENSORRT", "true").lower() in ("true", "1", "yes")
     DEVICE = os.getenv("DEVICE", "auto")
     CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", 0.3))
-    EXPORT_DYNAMIC_BATCH = os.getenv("EXPORT_DYNAMIC_BATCH", "true").lower() in ("true", "1", "yes")
+    EXPORT_DYNAMIC_BATCH = os.getenv("EXPORT_DYNAMIC_BATCH", "false").lower() in ("true", "1", "yes")
 
     # Classes — best.pt: yolov8s-seg, 7 classes (0..6), tên placeholder '0'..'6'.
     # Đặt CLASS_NAMES trong env khi biết nhãn thật.
@@ -73,13 +73,14 @@ class Settings:
     POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", 20))
     REQUIRE_LICENSE_KEY = os.getenv("REQUIRE_LICENSE_KEY", "false").lower() in ("true", "1", "yes")
     VIDEO_CODEC = os.getenv("VIDEO_CODEC", "auto")
+    FORCE_CPU_DECODE = os.getenv("FORCE_CPU_DECODE", "false").lower() in ("true", "1", "yes")
+    TARGET_FPS = float(os.getenv("TARGET_FPS", 2.0))
+    DECODE_MAX_DIM = int(os.getenv("DECODE_MAX_DIM", 1280))
 
     # Alarm
     ALARM_TYPE = os.getenv("ALARM_TYPE", "weapon")
     ALARM_SOURCE = os.getenv("ALARM_SOURCE", "grpc_det_weapon")
     JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", 60))
-    SAVE_IMAGE_DIR = os.getenv("SAVE_IMAGE_DIR", "/app/images")
-    SAVE_JPEG_QUALITY = int(os.getenv("SAVE_JPEG_QUALITY", 95))
 
     # Cooldown — chống spam alarm cho cùng 1 camera
     ALARM_COOLDOWN = float(os.getenv("ALARM_COOLDOWN", 10.0))

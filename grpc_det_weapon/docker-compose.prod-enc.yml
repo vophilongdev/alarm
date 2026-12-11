@@ -1,0 +1,52 @@
+# =============================================================================
+# COMPOSE (ENCODED VERSION) — Dịch vụ Phát Hiện Vũ Khí (GRPC_DET_WEAPON)
+# Sử dụng Docker Image đã mã hóa C-Extension (.so) không chứa mã nguồn .py
+#
+# Cách dùng:
+#   docker compose -f docker-compose.prod-enc.yml up -d
+# =============================================================================
+services:
+  detector:
+    image: harbor.tado.vn/long_dev/grpc-det-weapon:encode
+    container_name: grpc_det_weapon
+    volumes:
+      - ./app/models/yolo/pytorch:/app/models/yolo/pytorch
+      - ./models/weapon_trt:/app/models/yolo/trt
+    ports:
+      - "${PORT_HOST:-50062}:${GRPC_PORT:-50061}"
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "all"
+      GRPC_PORT: ${GRPC_PORT:-50061}
+      USE_TENSORRT: ${USE_TENSORRT:-true}
+      DEVICE: ${DEVICE:-0}
+      CONF_THRESHOLD: ${CONF_THRESHOLD:-0.3}
+      BATCH_SIZE: ${BATCH_SIZE:-8}
+      BATCH_TIMEOUT_MS: ${BATCH_TIMEOUT_MS:-10}
+      CLASS_NAMES: ${CLASS_NAMES:-}
+      PERSON_CLASS_IDS: ${PERSON_CLASS_IDS:-0}
+      WEAPON_CLASS_IDS: ${WEAPON_CLASS_IDS:-1,2,3,4,5,6}
+      DILATION_KERNEL_SIZE: ${DILATION_KERNEL_SIZE:-5}
+      MIN_OVERLAP_PIXELS: ${MIN_OVERLAP_PIXELS:-15}
+      MIN_OVERLAP_RATIO: ${MIN_OVERLAP_RATIO:-0.05}
+      BASE_URL_API: ${BASE_URL_API:-https://api-dev.tado.vn}
+      SESSION_KEY: ${SESSION_KEY:-}
+      SERVICE_TYPE: ${SERVICE_TYPE:-weapon,weapon_detection}
+      POLL_INTERVAL: ${POLL_INTERVAL:-20}
+      REQUIRE_LICENSE_KEY: ${REQUIRE_LICENSE_KEY:-false}
+      VIDEO_CODEC: ${VIDEO_CODEC:-auto}
+      FORCE_CPU_DECODE: ${FORCE_CPU_DECODE:-false}
+      TARGET_FPS: ${TARGET_FPS:-2.0}
+      DECODE_MAX_DIM: ${DECODE_MAX_DIM:-1280}
+      ALARM_COOLDOWN: ${ALARM_COOLDOWN:-10}
+      ALARM_TYPE: ${ALARM_TYPE:-weapon}
+      ALARM_SOURCE: ${ALARM_SOURCE:-grpc_det_weapon}
+      JPEG_QUALITY: ${JPEG_QUALITY:-60}
+    gpus: all
+    restart: always
+    networks:
+      - grpc-net
+
+networks:
+  grpc-net:
+    driver: bridge
+

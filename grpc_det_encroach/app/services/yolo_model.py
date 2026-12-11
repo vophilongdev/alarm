@@ -115,8 +115,50 @@ def init_yolo():
     return net, device, model_is_pt
 
 
+def _box_overlap(a: dict, b: dict):
+    """Trả về (iou, iom) giữa 2 box dict."""
+    ix1 = max(a["x1"], b["x1"])
+    iy1 = max(a["y1"], b["y1"])
+    ix2 = min(a["x2"], b["x2"])
+    iy2 = min(a["y2"], b["y2"])
+    iw = max(0, ix2 - ix1)
+    ih = max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0, 0.0
+    area_a = max(0, a["x2"] - a["x1"]) * max(0, a["y2"] - a["y1"])
+    area_b = max(0, b["x2"] - b["x1"]) * max(0, b["y2"] - b["y1"])
+    union = area_a + area_b - inter
+    min_area = min(area_a, area_b)
+    iou = inter / union if union > 0 else 0.0
+    iom = inter / min_area if min_area > 0 else 0.0
+    return iou, iom
+
+
+def _dedup_boxes(boxes: list, iou_thresh: float, iom_thresh: float) -> list:
+    """
+    Khử trùng class-agnostic sau YOLO: 1 vật thể chỉ giữ duy nhất 1 box
+    có confidence cao nhất (tránh cùng 1 vật bị bắt trùng 2 class như obj_2 & obj_7
+    hoặc 1 box nhỏ lồng bên trong box lớn).
+    """
+    if len(boxes) <= 1:
+        return boxes
+    ordered = sorted(boxes, key=lambda b: b["confidence"], reverse=True)
+    kept = []
+    for cand in ordered:
+        dup = False
+        for ref in kept:
+            iou, iom = _box_overlap(cand, ref)
+            if iou >= iou_thresh or iom >= iom_thresh:
+                dup = True
+                break
+        if not dup:
+            kept.append(cand)
+    return kept
+
+
 def _parse_boxes(results, item, conf_thresh):
-    """Extract filtered + rescaled boxes from one ultralytics result."""
+    """Extract filtered + rescaled + class-agnostic deduplicated boxes from one ultralytics result."""
     orig_w, orig_h = item["orig_w"], item["orig_h"]
     allowed_classes = item.get("allowed_classes")
     h_rs, w_rs = item["img"].shape[:2]
@@ -148,25 +190,31 @@ def _parse_boxes(results, item, conf_thresh):
             "class_id": cls,
             "confidence": conf,
         })
-    return output
+    iou_thresh = float(getattr(settings, "NMS_IOU_THRESHOLD", 0.45))
+    iom_thresh = float(getattr(settings, "DEDUP_IOM_THRESHOLD", 0.75))
+    return _dedup_boxes(output, iou_thresh, iom_thresh)
 
 
 def detect_frame(model, device, model_is_pt, img_resized, orig_w, orig_h,
                  allowed_classes=None) -> list:
-    """Detect on a single frame → list of box dicts."""
+    """Detect on a single frame → list of deduplicated box dicts."""
     conf_thresh = float(settings.CONF_THRESHOLD)
+    nms_iou = float(getattr(settings, "NMS_IOU_THRESHOLD", 0.45))
     item = {"img": img_resized, "orig_w": orig_w, "orig_h": orig_h,
             "allowed_classes": allowed_classes}
 
     try:
         if model_is_pt:
-            results = model(img_resized, device=device, verbose=False)[0]
+            results = model(img_resized, device=device, conf=conf_thresh,
+                            iou=nms_iou, agnostic_nms=True, verbose=False)[0]
         else:
-            results = model.predict(source=img_resized, device=device, verbose=False)[0]
+            results = model.predict(source=img_resized, device=device, conf=conf_thresh,
+                                    iou=nms_iou, agnostic_nms=True, verbose=False)[0]
     except Exception as exc:
         if device != "cpu":
             print(f"⚠️ [YOLO FALLBACK CPU] GPU inference failed ({exc}). Retrying on CPU...")
-            results = model(img_resized, device="cpu", verbose=False)[0]
+            results = model(img_resized, device="cpu", conf=conf_thresh,
+                            iou=nms_iou, agnostic_nms=True, verbose=False)[0]
         else:
             raise exc
 
@@ -182,6 +230,7 @@ def detect_batch(model, device, model_is_pt, batch_items: list) -> list:
         return []
 
     conf_thresh = float(settings.CONF_THRESHOLD)
+    nms_iou = float(getattr(settings, "NMS_IOU_THRESHOLD", 0.45))
 
     if len(batch_items) == 1:
         item = batch_items[0]
@@ -192,9 +241,11 @@ def detect_batch(model, device, model_is_pt, batch_items: list) -> list:
 
     try:
         if model_is_pt:
-            results_list = model(imgs_list, device=device, verbose=False)
+            results_list = model(imgs_list, device=device, conf=conf_thresh,
+                                 iou=nms_iou, agnostic_nms=True, verbose=False)
         else:
-            results_list = model.predict(source=imgs_list, device=device, verbose=False)
+            results_list = model.predict(source=imgs_list, device=device, conf=conf_thresh,
+                                         iou=nms_iou, agnostic_nms=True, verbose=False)
     except Exception as exc:
         print(f"⚠️ [YOLO BATCH FALLBACK] Engine không hỗ trợ batch>{len(batch_items)} "
               f"({exc}). Chuyển sang xử lý tuần tự...")

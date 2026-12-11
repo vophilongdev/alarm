@@ -10,7 +10,58 @@ from services.sdk.dist.HCNetSDK import *
 from services.sdk.dist.PlayCtrl import *
 import threading
 import gc
+import atexit
 from collections import deque
+
+
+# ---------------------------------------------------------------------------
+# HCNetSDK process lifecycle
+# ---------------------------------------------------------------------------
+# NET_DVR_Init / NET_DVR_Cleanup act on the WHOLE process. Viewers used to call Init in
+# every constructor (one per reconnect) and Cleanup in cleanup(), which tore down the SDK
+# under every other Hikvision camera in the process. Init once here, clean up once at
+# exit (shutdown_sdk). PlayM4 ports stay per viewer.
+_sdk_lock = threading.Lock()
+_sdk_libs = None  # (Objdll, Playctrldll) once NET_DVR_Init succeeded
+
+
+def ensure_sdk(dll_path):
+    """Load the libraries and call NET_DVR_Init exactly once per process (thread-safe)."""
+    global _sdk_libs
+    with _sdk_lock:
+        if _sdk_libs is not None:
+            return _sdk_libs
+        if 'linux' not in sys.platform:
+            raise Exception(f"Unsupported platform: {sys.platform}")
+        cwd = os.getcwd()
+        try:
+            # The SDK resolves its own dependencies relative to the working directory.
+            os.chdir(dll_path)
+            objdll = ctypes.cdll.LoadLibrary("./libhcnetsdk.so")
+            playctrldll = ctypes.cdll.LoadLibrary("./libPlayCtrl.so")
+        except Exception as e:
+            raise Exception(f"Failed to load SDK libraries: {e}")
+        finally:
+            os.chdir(cwd)
+        if not objdll.NET_DVR_Init():
+            raise Exception("Failed to initialize SDK")
+        sdk_path = NET_DVR_LOCAL_SDK_PATH()
+        sdk_path.sPath = dll_path.encode('utf-8')
+        objdll.NET_DVR_SetSDKInitCfg(2, byref(sdk_path))
+        _sdk_libs = (objdll, playctrldll)
+        atexit.register(shutdown_sdk)
+        print("✓ HCNetSDK initialized (once per process)")
+        return _sdk_libs
+
+
+def shutdown_sdk():
+    """NET_DVR_Cleanup for the whole process. Call once, after every reader has stopped."""
+    global _sdk_libs
+    with _sdk_lock:
+        if _sdk_libs is not None:
+            objdll = _sdk_libs[0]
+            _sdk_libs = None
+            objdll.NET_DVR_Cleanup()
 
 
 class HIKCameraViewer:
@@ -19,11 +70,13 @@ class HIKCameraViewer:
     """
     
     def __init__(self, dll_path='services/sdk/dist', max_frame_buffer=3):
+        """Args:
+            dll_path: directory containing the SDK libraries.
+            max_frame_buffer: maximum number of frames kept in the buffer.
         """
-        Args:
-            dll_path: Đường dẫn đến thư mục chứa SDK libraries
-            max_frame_buffer: Số frame tối đa giữ trong buffer
-        """
+        if not os.path.isabs(dll_path):
+            curr_dir = os.path.dirname(os.path.abspath(__file__))
+            dll_path = os.path.abspath(os.path.join(curr_dir, 'dist'))
         self.dll_path = dll_path
         self.platform = sys.platform
         self.Objdll = None
@@ -44,71 +97,25 @@ class HIKCameraViewer:
         self.gc_counter = 0
         self.gc_interval = 100
         
-        self._load_dll()
+        self.Objdll, self.Playctrldll = ensure_sdk(self.dll_path)
         self._init_sdk()
     
-    def _load_dll(self):
-        """Load SDK libraries theo platform"""
-        try:
-            if 'win' in self.platform:
-                # ... (giữ nguyên code Windows) ...
-                pass
-
-            elif 'linux' in self.platform:
-                # Linux: sử dụng .so
-                hcnet_lib_name = 'libhcnetsdk.so'
-                playctrl_lib_name = 'libPlayCtrl.so'
-                
-                # Lưu lại thư mục hiện tại
-                cwd = os.getcwd()
-                
-                try:
-                    # 1. Chuyển thư mục làm việc vào thư mục SDK
-                    print(f"Changing working directory to: {self.dll_path}")
-                    os.chdir(self.dll_path)
-                    
-                    # 2. Load dependencies (Nếu cần thiết, nhưng thường chdir là đủ)
-                    # self._load_linux_dependencies() 
-
-                    # 3. Load thư viện chính bằng tên file (không cần đường dẫn tuyệt đối nữa)
-                    # Lưu ý: dùng "./" để chỉ định load tại thư mục hiện tại
-                    self.Objdll = ctypes.cdll.LoadLibrary(f"./{hcnet_lib_name}")
-                    self.Playctrldll = ctypes.cdll.LoadLibrary(f"./{playctrl_lib_name}")
-                    
-                    print(f"✓ SDK libraries loaded successfully via os.chdir trick")
-
-                except Exception as e:
-                    raise e
-                finally:
-                    # 4. Quan trọng: Chuyển lại về thư mục gốc ban đầu
-                    os.chdir(cwd)
-            
-            else:
-                raise Exception(f"Unsupported platform: {self.platform}")
-
-        except Exception as e:
-            raise Exception(f"Failed to load SDK libraries: {e}")
-    
     def _load_linux_dependencies(self):
-        """Load các thư viện phụ thuộc trên Linux"""
+        """Load the dependent shared libraries on Linux."""
         try:
-            # Danh sách dependencies quan trọng
-            # Lưu ý: Thứ tự rất quan trọng, libAudioRender nên được load sớm
             dep_libs = [
                 'libanalyzedata.so',
-                'libAudioRender.so',  # <--- File đang bị lỗi
+                'libAudioRender.so',
                 'libHCCore.so',
                 'libhpr.so',
                 'libHCPreview.so',
-                'libSuperRender.so'   # Thường đi kèm với AudioRender
+                'libSuperRender.so'
             ]
             
             for lib in dep_libs:
                 lib_path = os.path.join(self.dll_path, lib)
                 if os.path.exists(lib_path):
                     try:
-                        # QUAN TRỌNG: Sử dụng RTLD_GLOBAL để các lib sau có thể nhìn thấy lib này
-                        # mode=os.RTLD_GLOBAL hoặc ctypes.RTLD_GLOBAL
                         ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
                         print(f"Loaded dependency: {lib}")
                     except Exception as e:
@@ -118,23 +125,14 @@ class HIKCameraViewer:
             print(f"Warning: Some dependencies may not be loaded: {e}")
     
     def _init_sdk(self):
-        """Khởi tạo SDK"""
-        if not self.Objdll.NET_DVR_Init():
-            raise Exception("Failed to initialize SDK")
-        
-        # Set SDK working directory (quan trọng trên Linux)
-        if 'linux' in self.platform:
-            sdk_path = NET_DVR_LOCAL_SDK_PATH()
-            sdk_path.sPath = self.dll_path.encode('utf-8')
-            self.Objdll.NET_DVR_SetSDKInitCfg(2, byref(sdk_path))
-        
+        """Per-viewer setup: a PlayM4 decode port. The SDK itself is initialised once in ensure_sdk()."""
         if not self.Playctrldll.PlayM4_GetPort(byref(self.PlayCtrl_Port)):
             raise Exception("Failed to get playback port")
         
         print("✓ SDK initialized")
     
     def _dec_callback(self, nPort, pBuf, nSize, pFrameInfo, nUser, nReserved2):
-        """Decode callback - xử lý frame"""
+        """Decode callback: handles a decoded frame."""
         if pFrameInfo.contents.nType == 3:  # YUV frame data
             try:
                 nWidth = pFrameInfo.contents.nWidth
@@ -159,7 +157,7 @@ class HIKCameraViewer:
                 print(f"Error in decode callback: {e}")
     
     def _realdata_callback(self, lPlayHandle, dwDataType, pBuffer, dwBufSize, pUser):
-        """Callback nhận stream data"""
+        """Callback receiving stream data."""
         if dwDataType == NET_DVR_SYSHEAD:
             self.Playctrldll.PlayM4_SetStreamOpenMode(self.PlayCtrl_Port, 0)
             
@@ -182,7 +180,7 @@ class HIKCameraViewer:
             self.Playctrldll.PlayM4_InputData(self.PlayCtrl_Port, pBuffer, dwBufSize)
     
     def connect(self, ip, port, username, password):
-        """Kết nối đến camera"""
+        """Connect to the camera."""
         if self.is_connected:
             print("⚠ Already connected. Disconnect first.")
             return False
@@ -212,7 +210,7 @@ class HIKCameraViewer:
         return True
     
     def disconnect(self):
-        """Ngắt kết nối"""
+        """Disconnect."""
         if not self.is_connected:
             print("⚠ Not connected")
             return
@@ -228,7 +226,7 @@ class HIKCameraViewer:
         self.is_connected = False
     
     def start_stream(self, channel=1, stream_type=0):
-        """Bắt đầu streaming"""
+        """Start streaming."""
         if not self.is_connected:
             print("✗ Not connected. Call connect() first.")
             return False
@@ -263,7 +261,7 @@ class HIKCameraViewer:
         return True
     
     def stop_stream(self):
-        """Dừng streaming"""
+        """Stop streaming."""
         if not self.is_streaming:
             print("⚠ Not streaming")
             return
@@ -287,23 +285,34 @@ class HIKCameraViewer:
         print("✓ Stream stopped")
     
     def get_frame(self):
-        """Lấy frame mới nhất"""
+        """Return the latest frame."""
         with self.frame_lock:
             if len(self.frame_buffer) > 0:
                 return self.frame_buffer[-1].copy()
             return None
     
+    def get_frame_seq(self):
+        """Return (frame_bgr, seq). ``seq`` is frame_count, so the caller can tell a NEW
+        frame from the previous one (get_frame() does not clear the buffer). Analysing
+        the same frame repeatedly pulls the background model towards it, shrinks the
+        difference image and raises the effective alpha, so motion gets missed.
+        """
+        with self.frame_lock:
+            if len(self.frame_buffer) > 0:
+                return self.frame_buffer[-1].copy(), self.frame_count
+            return None, self.frame_count
+
     def is_frame_available(self):
-        """Kiểm tra có frame không"""
+        """Return True if a frame is available."""
         with self.frame_lock:
             return len(self.frame_buffer) > 0
     
     def get_frame_count(self):
-        """Lấy số frame đã nhận"""
+        """Return the number of frames received."""
         return self.frame_count
     
     def cleanup(self):
-        """Giải phóng tài nguyên"""
+        """Release resources."""
         print("\n[Cleanup] Releasing resources...")
         
         if self.is_streaming:
@@ -316,9 +325,8 @@ class HIKCameraViewer:
             self.Playctrldll.PlayM4_FreePort(self.PlayCtrl_Port)
             self.PlayCtrl_Port = c_long(-1)
         
-        if self.Objdll:
-            self.Objdll.NET_DVR_Cleanup()
-        
+        # Never NET_DVR_Cleanup here: it is process-wide (see shutdown_sdk).
+
         with self.frame_lock:
             self.frame_buffer.clear()
         
@@ -327,4 +335,7 @@ class HIKCameraViewer:
     
     def __del__(self):
         """Destructor"""
-        self.cleanup()
+        try:
+            self.cleanup()
+        except Exception:
+            pass

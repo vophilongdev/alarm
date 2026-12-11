@@ -1,0 +1,52 @@
+# =============================================================================
+# COMPOSE (ENCODED VERSION) — Dịch vụ Lấn Chiếm (GRPC_DET_ENCROACH)
+# Sử dụng Docker Image đã mã hóa C-Extension (.so) không chứa mã nguồn .py
+#
+# Cách dùng:
+#   docker compose -f docker-compose.prod-enc.yml up -d
+# =============================================================================
+services:
+  detector:
+    image: harbor.tado.vn/long_dev/grpc-det-encroach:encode
+    container_name: grpc_det_encroach
+    volumes:
+      - ./app/models/yolo/pytorch:/app/models/yolo/pytorch
+      - ./models/encroach_trt:/app/models/yolo/trt
+    ports:
+      - "50060:50060"
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "all"
+      GRPC_PORT: 50060
+      USE_TENSORRT: ${USE_TENSORRT:-true}
+      DEVICE: ${DEVICE:-0}
+      CONF_THRESHOLD: ${CONF_THRESHOLD:-0.35}
+      BATCH_SIZE: ${BATCH_SIZE:-8}
+      BATCH_TIMEOUT_MS: ${BATCH_TIMEOUT_MS:-10}
+      CLASS_NAMES: ${CLASS_NAMES:-}
+      BASE_URL_API: ${BASE_URL_API:-https://api-dev.tado.vn}
+      SESSION_KEY: ${SESSION_KEY:-}
+      SERVICE_TYPE: ${SERVICE_TYPE:-sidewalk_occupation,encroach}
+      POLL_INTERVAL: ${POLL_INTERVAL:-20}
+      REQUIRE_LICENSE_KEY: ${REQUIRE_LICENSE_KEY:-false}
+      VIDEO_CODEC: ${VIDEO_CODEC:-auto}
+      FORCE_CPU_DECODE: ${FORCE_CPU_DECODE:-false}
+      TARGET_FPS: ${TARGET_FPS:-2.0}
+      DECODE_MAX_DIM: ${DECODE_MAX_DIM:-1280}
+      CHECK_INTERVAL: ${CHECK_INTERVAL:-60}
+      DWELL_SECONDS: ${DWELL_SECONDS:-10}
+      ALARM_COOLDOWN: ${ALARM_COOLDOWN:-60}
+      ALARM_TYPE: ${ALARM_TYPE:-encroach}
+      ALARM_SOURCE: ${ALARM_SOURCE:-grpc_det_encroach}
+      JPEG_QUALITY: ${JPEG_QUALITY:-60}
+      NMS_IOU_THRESHOLD: ${NMS_IOU_THRESHOLD:-0.45}
+      DEDUP_IOM_THRESHOLD: ${DEDUP_IOM_THRESHOLD:-0.75}
+      OUT_ROI_GRACE_FRAMES: ${OUT_ROI_GRACE_FRAMES:-4}
+    gpus: all
+    restart: always
+    networks:
+      - grpc-net
+
+networks:
+  grpc-net:
+    driver: bridge
+

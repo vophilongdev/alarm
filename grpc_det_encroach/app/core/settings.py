@@ -48,24 +48,32 @@ class Settings:
     POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", 20))
     REQUIRE_LICENSE_KEY = os.getenv("REQUIRE_LICENSE_KEY", "false").lower() in ("true", "1", "yes")
 
-    # Video Codec: auto / h264 / h265
+    # Video Codec & Decode
     VIDEO_CODEC = os.getenv("VIDEO_CODEC", "auto")
+    FORCE_CPU_DECODE = os.getenv("FORCE_CPU_DECODE", "false").lower() in ("true", "1", "yes")
+    TARGET_FPS = float(os.getenv("TARGET_FPS", 2.0))
+    DECODE_MAX_DIM = int(os.getenv("DECODE_MAX_DIM", 1280))
 
     # Alarm
     ALARM_TYPE = os.getenv("ALARM_TYPE", "encroach")
     ALARM_SOURCE = os.getenv("ALARM_SOURCE", "grpc_det_encroach")
     JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", 60))
-    SAVE_IMAGE_DIR = os.getenv("SAVE_IMAGE_DIR", "/app/images")
-    SAVE_JPEG_QUALITY = int(os.getenv("SAVE_JPEG_QUALITY", 95))
 
-    # Lấn chiếm: quá DWELL_SECONDS giây liên tục trong ROI thì báo
+    # Lấn chiếm: kiểm tra định kỳ mỗi CHECK_INTERVAL giây (mặc định 60s),
+    # gom toàn bộ đối tượng đang ở trong ROI >= DWELL_SECONDS thành 1 cảnh báo duy nhất.
+    CHECK_INTERVAL = float(os.getenv("CHECK_INTERVAL", os.getenv("ALARM_COOLDOWN", 60.0)))
     DWELL_SECONDS = float(os.getenv("DWELL_SECONDS", 10.0))
     ALARM_COOLDOWN = float(os.getenv("ALARM_COOLDOWN", 60.0))
+
+    # Khử trùng box đa-class (class-agnostic NMS + lọc box lồng nhau)
+    NMS_IOU_THRESHOLD = float(os.getenv("NMS_IOU_THRESHOLD", 0.45))
+    DEDUP_IOM_THRESHOLD = float(os.getenv("DEDUP_IOM_THRESHOLD", 0.75))
 
     # Tracker
     MATCH_IOU_THRESHOLD = float(os.getenv("MATCH_IOU_THRESHOLD", 0.25))
     MAX_LOST_ROUNDS = int(os.getenv("MAX_LOST_ROUNDS", 60))
     TRACK_TTL = float(os.getenv("TRACK_TTL", 60.0))
+    OUT_ROI_GRACE_FRAMES = int(os.getenv("OUT_ROI_GRACE_FRAMES", 4))
 
 
 settings = Settings()

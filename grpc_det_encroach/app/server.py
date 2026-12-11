@@ -34,6 +34,7 @@ from services.yolo_model import init_yolo, detect_batch
 
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", 8))
 BATCH_TIMEOUT_SEC = float(os.getenv("BATCH_TIMEOUT_MS", 10)) / 1000.0
+LOG_EVERY_SEC = float(os.getenv("BATCH_LOG_EVERY_SEC", 30.0))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,29 +51,79 @@ class YoloServiceServicer(detector_pb2_grpc.YoloServiceServicer):
         self.alarm_pool = futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="alarm")
 
+        # Thống kê gộp để không spam log mỗi batch
+        self._stat_lock = threading.Lock()
+        self._stat_t0 = time.monotonic()
+        self._stat_batches = 0
+        self._stat_frames = 0
+        self._stat_gpu_ms = 0.0
+        self._stat_detected = 0
+        self._stat_classes = Counter()
+
         self.worker_thread = threading.Thread(target=self._batch_worker_loop, daemon=True)
         self.worker_thread.start()
         logger.info("Dynamic batching bật (BATCH_SIZE=%d, TIMEOUT=%.0fms). Model sẵn sàng.",
                     BATCH_SIZE, BATCH_TIMEOUT_SEC * 1000)
 
+    def infer_frame(self, img_resized, orig_w: int, orig_h: int,
+                    allowed_classes=None, timeout: float = 5.0) -> list:
+        """Đẩy 1 frame vào batch_queue (thread-safe, dùng chung cho gRPC và stream_runner)."""
+        item = {
+            "img": img_resized,
+            "orig_w": orig_w,
+            "orig_h": orig_h,
+            "allowed_classes": allowed_classes,
+        }
+        event = threading.Event()
+        req_tuple = {"item": item, "event": event, "result": []}
+        self.batch_queue.put(req_tuple)
+        if not event.wait(timeout=timeout):
+            raise TimeoutError("Batch inference timeout")
+        return req_tuple["result"]
+
+    def _accumulate_stats(self, n_frames: int, gpu_ms: float, detected: int, class_counts: Counter):
+        now = time.monotonic()
+        with self._stat_lock:
+            self._stat_batches += 1
+            self._stat_frames += n_frames
+            self._stat_gpu_ms += gpu_ms
+            self._stat_detected += detected
+            self._stat_classes.update(class_counts)
+            elapsed = now - self._stat_t0
+            if elapsed < LOG_EVERY_SEC:
+                return
+            batches, frames = self._stat_batches, self._stat_frames
+            gpu_ms_tot, detected_tot = self._stat_gpu_ms, self._stat_detected
+            classes = self._stat_classes
+            self._stat_t0 = now
+            self._stat_batches = self._stat_frames = self._stat_detected = 0
+            self._stat_gpu_ms = 0.0
+            self._stat_classes = Counter()
+
+        avg_batch = frames / batches if batches else 0.0
+        avg_gpu = gpu_ms_tot / batches if batches else 0.0
+        class_summary = ", ".join(f"{k}: {v}" for k, v in classes.items()) or "none"
+        logger.info("Batch stats: %d frame / %.1fs (%.1f fps) | batch tb %.1f/%d | GPU tb %.1fms | Detected: %d [%s]",
+                    frames, elapsed, frames / elapsed, avg_batch, BATCH_SIZE, avg_gpu, detected_tot, class_summary)
+
     def _batch_worker_loop(self):
         while not self.shutdown_flag.is_set():
-            batch_requests = []
-            t_start_wait = time.time()
+            # Chờ request ĐẦU TIÊN với timeout dài (0.5s) để không spin 1000 lần/giây khi rảnh.
+            try:
+                first = self.batch_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
 
+            batch_requests = [first]
+            deadline = time.monotonic() + BATCH_TIMEOUT_SEC
             while len(batch_requests) < BATCH_SIZE:
-                remaining_time = BATCH_TIMEOUT_SEC - (time.time() - t_start_wait)
-                if remaining_time <= 0 and batch_requests:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
                 try:
-                    batch_requests.append(self.batch_queue.get(timeout=max(0.001, remaining_time)))
+                    batch_requests.append(self.batch_queue.get(timeout=remaining))
                 except queue.Empty:
-                    if batch_requests:
-                        break
-                    continue
-
-            if not batch_requests:
-                continue
+                    break
 
             t_gpu_start = time.perf_counter()
             try:
@@ -90,6 +141,11 @@ class YoloServiceServicer(detector_pb2_grpc.YoloServiceServicer):
 
             t_gpu_dur_ms = (time.perf_counter() - t_gpu_start) * 1000.0
 
+            if len(batch_results) != len(batch_requests):
+                batch_results = list(batch_results) + [
+                    [] for _ in range(len(batch_requests) - len(batch_results))
+                ]
+
             total_detected = 0
             class_counts = Counter()
             for idx, req_tuple in enumerate(batch_requests):
@@ -100,10 +156,7 @@ class YoloServiceServicer(detector_pb2_grpc.YoloServiceServicer):
                     class_counts[box["class_name"]] += 1
                 req_tuple["event"].set()
 
-            class_summary = ", ".join(f"{k}: {v}" for k, v in class_counts.items()) or "none"
-            logger.info("Batch: %d/%d | GPU: %.1fms | Detected: %d [%s]",
-                        len(batch_requests), BATCH_SIZE, t_gpu_dur_ms,
-                        total_detected, class_summary)
+            self._accumulate_stats(len(batch_requests), t_gpu_dur_ms, total_detected, class_counts)
 
     def DetectFrame(self, request, context):
         stream_id = request.stream_id
@@ -217,6 +270,7 @@ class YoloServiceServicer(detector_pb2_grpc.YoloServiceServicer):
                 stream_id=stream_id,
                 attributes={
                     "camera_name": cam.get("name"),
+                    "check_interval_seconds": settings.CHECK_INTERVAL,
                     "threshold_seconds": settings.DWELL_SECONDS,
                     "object_count": len(objects),
                     "max_dwell_seconds": max(o["dwell_seconds"] for o in objects),
@@ -250,9 +304,10 @@ def serve():
     detector_pb2_grpc.add_YoloServiceServicer_to_server(servicer, server)
     server.add_insecure_port(f"[::]:{settings.GRPC_PORT}")
     server.start()
-    logger.info("gRPC on port %d | service_type=%s | dwell>%.0fs | %d camera",
+    logger.info("gRPC on port %d | service_type=%s | check_interval=%.0fs | dwell>=%.0fs | nms_iou=%.2f | %d camera",
                 settings.GRPC_PORT, settings.SERVICE_TYPE,
-                settings.DWELL_SECONDS, registry.count())
+                settings.CHECK_INTERVAL, settings.DWELL_SECONDS,
+                settings.NMS_IOU_THRESHOLD, registry.count())
     try:
         server.wait_for_termination()
     finally:

@@ -1,18 +1,18 @@
 # Chạy đơn lẻ service này: docker compose up -d --build
 services:
   detector:
-    build: .
-    image: harbor.tado.vn/long_dev/grpc-det-weapon:v1.0.0
+    image: harbor.tado.vn/long_dev/grpc-det-weapon:encode
     container_name: grpc_det_weapon
     volumes:
-      - ./app:/app
+      # - ./app:/app  # Bỏ mount code thô khi dùng bản mã hóa (.so)
+      - ./app/models/yolo/pytorch:/app/models/yolo/pytorch
       - ./models/weapon_trt:/app/models/yolo/trt
-      - ${DATA_DIR:-/home/tado/data/detect}/alarm:/app/images
     ports:
       - "${PORT_HOST:-50062}:${GRPC_PORT:-50061}"
     environment:
+      NVIDIA_DRIVER_CAPABILITIES: "all"
       GRPC_PORT: ${GRPC_PORT:-50061}
-      USE_TENSORRT: ${USE_TENSORRT:-false}
+      USE_TENSORRT: ${USE_TENSORRT:-true}
       DEVICE: ${DEVICE:-auto}
       CONF_THRESHOLD: ${CONF_THRESHOLD:-0.3}
       BATCH_SIZE: ${BATCH_SIZE:-8}
@@ -31,12 +31,13 @@ services:
       POLL_INTERVAL: ${POLL_INTERVAL:-20}
       REQUIRE_LICENSE_KEY: ${REQUIRE_LICENSE_KEY:-false}
       VIDEO_CODEC: ${VIDEO_CODEC:-auto}
+      FORCE_CPU_DECODE: ${FORCE_CPU_DECODE:-false}
+      TARGET_FPS: ${TARGET_FPS:-2.0}
+      DECODE_MAX_DIM: ${DECODE_MAX_DIM:-1280}
       ALARM_COOLDOWN: ${ALARM_COOLDOWN:-10}
       ALARM_TYPE: ${ALARM_TYPE:-weapon}
       ALARM_SOURCE: ${ALARM_SOURCE:-grpc_det_weapon}
       JPEG_QUALITY: ${JPEG_QUALITY:-60}
-      SAVE_IMAGE_DIR: ${SAVE_IMAGE_DIR:-/app/images}
-      SAVE_JPEG_QUALITY: ${SAVE_JPEG_QUALITY:-95}
     gpus: all
     restart: always
     networks:

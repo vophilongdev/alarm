@@ -1,12 +1,15 @@
 """
-encroach_tracker.py — logic lấn chiếm.
+encroach_tracker.py — logic lấn chiếm theo chu kỳ check định kỳ (mặc định 1 phút / lần).
 
-ROI do UI vẽ và gửi kèm request; service chỉ kiểm tra vật thể có nằm trong ROI
-và nằm liên tục bao lâu. Quá DWELL_SECONDS thì báo alarm.
-
-Thời gian đếm bằng wall-clock (time.monotonic), không đếm theo số frame, để
-ngưỡng 10 giây không bị lệch khi FPS thay đổi.
+Cơ chế:
+  1) ROI do UI/CMS vẽ; mỗi frame cập nhật trạng thái track (nằm trong ROI bao lâu,
+     khử rung viền ROI bằng OUT_ROI_GRACE_FRAMES, ổn định nhãn bằng majority vote).
+  2) Đúng mỗi CHECK_INTERVAL giây (mặc định 60s) trên mỗi camera, kiểm tra 1 lần:
+     gom TẤT CẢ các đối tượng (đã khử trùng) đang còn nằm trong ROI với
+     dwell >= DWELL_SECONDS thành 1 danh sách duy nhất để gửi đúng 1 cảnh báo lên UI.
+  3) Nếu không có đối tượng nào vi phạm ở mốc check thì không gửi cảnh báo.
 """
+from collections import Counter, deque
 import logging
 import threading
 import time
@@ -51,7 +54,7 @@ def parse_roi(points, frame_w: int, frame_h: int):
     return np.array(pts, dtype=np.int32)
 
 
-def _iou(a, b) -> float:
+def _iou_iom(a, b):
     ax1, ay1, ax2, ay2 = a
     bx1, by1, bx2, by2 = b
     ix1, iy1 = max(ax1, bx1), max(ay1, by1)
@@ -59,16 +62,44 @@ def _iou(a, b) -> float:
     iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
     inter = iw * ih
     if inter <= 0:
-        return 0.0
+        return 0.0, 0.0
     area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
     area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
     union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
+    min_area = min(area_a, area_b)
+    iou = inter / union if union > 0 else 0.0
+    iom = inter / min_area if min_area > 0 else 0.0
+    return iou, iom
+
+
+def _iou(a, b) -> float:
+    return _iou_iom(a, b)[0]
+
+
+def _dedup_detections(detections: list) -> list:
+    """Lớp phòng vệ khử trùng bbox ngay tại đầu vào tracker (class-agnostic)."""
+    if len(detections) <= 1:
+        return list(detections)
+    iou_thresh = float(getattr(settings, "NMS_IOU_THRESHOLD", 0.45))
+    iom_thresh = float(getattr(settings, "DEDUP_IOM_THRESHOLD", 0.75))
+    ordered = sorted(detections, key=lambda d: d.get("confidence", 0.0), reverse=True)
+    kept = []
+    for cand in ordered:
+        dup = False
+        for ref in kept:
+            iou, iom = _iou_iom(cand["bbox"], ref["bbox"])
+            if iou >= iou_thresh or iom >= iom_thresh:
+                dup = True
+                break
+        if not dup:
+            kept.append(cand)
+    return kept
 
 
 class _Track:
     __slots__ = ("track_id", "bbox", "class_name", "confidence",
-                 "roi_since", "last_seen", "alarmed_at", "lost")
+                 "roi_since", "last_seen", "lost", "out_roi_streak",
+                 "class_votes")
 
     def __init__(self, track_id: int, bbox, class_name: str, confidence: float, now: float):
         self.track_id = track_id
@@ -77,15 +108,16 @@ class _Track:
         self.confidence = confidence
         self.roi_since = None      # mốc bắt đầu vào ROI, None = đang ngoài ROI
         self.last_seen = now
-        self.alarmed_at = None     # lần bắn alarm gần nhất, None = chưa từng báo
         self.lost = 0
+        self.out_roi_streak = 0    # số frame liên tiếp bị báo ra khỏi ROI (chống rung viền)
+        self.class_votes = deque([class_name], maxlen=10)
+
+    def update_class(self, class_name: str):
+        self.class_votes.append(class_name)
+        self.class_name = Counter(self.class_votes).most_common(1)[0][0]
 
     def dwell(self, now: float) -> float:
         return 0.0 if self.roi_since is None else now - self.roi_since
-
-    def can_alarm(self, now: float) -> bool:
-        """Lần đầu vượt ngưỡng thì báo ngay; sau đó phải hết cooldown."""
-        return self.alarmed_at is None or now - self.alarmed_at > settings.ALARM_COOLDOWN
 
 
 class EncroachTracker:
@@ -95,31 +127,59 @@ class EncroachTracker:
         self.stream_id = stream_id
         self._tracks = {}
         self._next_id = 1
+        self._last_check_at = None
         self._lock = threading.Lock()
 
-    def _match(self, bbox, used: set):
-        """Ghép detection với track cũ bằng IoU lớn nhất, fallback qua khoảng cách tâm."""
-        best_id, best_iou = None, 0.0
-        for tid, tr in self._tracks.items():
-            if tid in used:
-                continue
-            v = _iou(bbox, tr.bbox)
-            if v > best_iou:
-                best_id, best_iou = tid, v
-        if best_iou >= settings.MATCH_IOU_THRESHOLD:
-            return best_id
+    def _match_all(self, detections: list):
+        """
+        Ghép detection → track_id theo 2 vòng:
+          Vòng 1: Ghép ưu tiên cặp (det, track) có IoU lớn nhất >= MATCH_IOU_THRESHOLD.
+          Vòng 2: Fallback khoảng cách tâm < 80px cho các detection/track còn lại.
+        Tránh trường hợp 1 vật che tạm làm 2 vật kế nhau hoán đổi track_id.
+        """
+        n = len(detections)
+        assigned = [None] * n
+        used_tracks = set()
+        track_ids = list(self._tracks.keys())
+        if not track_ids or n == 0:
+            return assigned
 
-        # Fallback: Ghép theo khoảng cách tâm (phù hợp với xe/vật thể đỗ cố định lấn chiếm)
-        cx1, cy1 = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
-        best_dist = 999999.0
-        for tid, tr in self._tracks.items():
-            if tid in used:
+        # Vòng 1: IoU greedy toàn cục
+        iou_pairs = []
+        for idx, det in enumerate(detections):
+            bbox = det["bbox"]
+            for tid in track_ids:
+                v = _iou(bbox, self._tracks[tid].bbox)
+                if v >= settings.MATCH_IOU_THRESHOLD:
+                    iou_pairs.append((v, idx, tid))
+        iou_pairs.sort(key=lambda x: x[0], reverse=True)
+        for _, idx, tid in iou_pairs:
+            if assigned[idx] is None and tid not in used_tracks:
+                assigned[idx] = tid
+                used_tracks.add(tid)
+
+        # Vòng 2: Center-distance fallback cho phần còn lại
+        dist_pairs = []
+        for idx, det in enumerate(detections):
+            if assigned[idx] is not None:
                 continue
-            tcx, tcy = (tr.bbox[0] + tr.bbox[2]) / 2.0, (tr.bbox[1] + tr.bbox[3]) / 2.0
-            dist = ((cx1 - tcx) ** 2 + (cy1 - tcy) ** 2) ** 0.5
-            if dist < 120 and dist < best_dist:
-                best_id, best_dist = tid, dist
-        return best_id
+            bx1, by1, bx2, by2 = det["bbox"]
+            cx1, cy1 = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+            for tid in track_ids:
+                if tid in used_tracks:
+                    continue
+                tx1, ty1, tx2, ty2 = self._tracks[tid].bbox
+                tcx, tcy = (tx1 + tx2) / 2.0, (ty1 + ty2) / 2.0
+                dist = ((cx1 - tcx) ** 2 + (cy1 - tcy) ** 2) ** 0.5
+                if dist < 80.0:
+                    dist_pairs.append((dist, idx, tid))
+        dist_pairs.sort(key=lambda x: x[0])
+        for _, idx, tid in dist_pairs:
+            if assigned[idx] is None and tid not in used_tracks:
+                assigned[idx] = tid
+                used_tracks.add(tid)
+
+        return assigned
 
     def update(self, detections, roi_contour, now: float = None):
         """
@@ -127,17 +187,24 @@ class EncroachTracker:
         roi_contour: contour từ parse_roi, None nghĩa là camera chưa vẽ ROI.
 
         Trả (results, alarm_ids):
-          results  - mỗi detection kèm track_id / in_roi / dwell_seconds
-          alarm_ids - track vừa vượt ngưỡng, cần bắn alarm
+          results   - mỗi detection (đã khử trùng) kèm track_id / in_roi / dwell_seconds
+          alarm_ids - chỉ khác rỗng ở mốc kiểm tra định kỳ CHECK_INTERVAL (60s),
+                      gom TẤT CẢ track đang còn trong ROI và có dwell >= DWELL_SECONDS.
         """
         now = now if now is not None else time.monotonic()
+        clean_dets = _dedup_detections(detections)
         results, alarm_ids, used = [], [], set()
+        grace_frames = int(getattr(settings, "OUT_ROI_GRACE_FRAMES", 4))
+        check_interval = float(getattr(settings, "CHECK_INTERVAL", 60.0))
 
         with self._lock:
-            for det in detections:
-                bbox = det["bbox"]
-                tid = self._match(bbox, used)
+            if self._last_check_at is None:
+                self._last_check_at = now
 
+            assigned = self._match_all(clean_dets)
+
+            for det, tid in zip(clean_dets, assigned):
+                bbox = det["bbox"]
                 if tid is None:
                     tid = self._next_id
                     self._next_id += 1
@@ -146,7 +213,7 @@ class EncroachTracker:
                 else:
                     tr = self._tracks[tid]
                     tr.bbox = bbox
-                    tr.class_name = det["class_name"]
+                    tr.update_class(det["class_name"])
                     tr.confidence = det["confidence"]
                 used.add(tid)
 
@@ -155,19 +222,17 @@ class EncroachTracker:
 
                 in_roi = self._in_roi(bbox, roi_contour)
                 if in_roi:
+                    tr.out_roi_streak = 0
                     if tr.roi_since is None:
                         tr.roi_since = now
                 else:
-                    tr.roi_since = None
-                    tr.alarmed_at = None  # ra khỏi ROI thì reset, lần sau vào tính lại
+                    if tr.roi_since is not None:
+                        tr.out_roi_streak += 1
+                        if tr.out_roi_streak > grace_frames:
+                            tr.roi_since = None
+                            tr.out_roi_streak = 0
 
                 dwell = tr.dwell(now)
-                if in_roi and dwell > settings.DWELL_SECONDS and tr.can_alarm(now):
-                    tr.alarmed_at = now
-                    alarm_ids.append(tid)
-                    logger.info("[%s] Lấn chiếm: track=%d class=%s dwell=%.1fs",
-                                self.stream_id, tid, tr.class_name, dwell)
-
                 results.append({
                     "bbox": bbox,
                     "class_name": tr.class_name,
@@ -178,6 +243,31 @@ class EncroachTracker:
                 })
 
             self._prune(used, now)
+
+            # Kiểm tra định kỳ đúng mỗi CHECK_INTERVAL giây (mặc định 60s) cho cả camera
+            if now - self._last_check_at >= check_interval:
+                self._last_check_at = now
+                violating = [
+                    r for r in results
+                    if r["in_roi"] and r["dwell_seconds"] >= settings.DWELL_SECONDS
+                ]
+                if violating:
+                    alarm_ids = [r["track_id"] for r in violating]
+                    summary = ", ".join(
+                        f"track={r['track_id']}({r['class_name']}, {r['dwell_seconds']:.0f}s)"
+                        for r in violating
+                    )
+                    logger.info(
+                        "[%s] ⏱️ Check định kỳ (%.0fs): %d đối tượng lấn chiếm trong ROI → %s",
+                        self.stream_id, check_interval, len(violating), summary,
+                    )
+                else:
+                    in_roi_now = sum(1 for r in results if r["in_roi"])
+                    logger.info(
+                        "[%s] ⏱️ Check định kỳ (%.0fs): 0 đối tượng lấn chiếm (detected=%d, in_roi=%d, roi=%s)",
+                        self.stream_id, check_interval, len(results), in_roi_now,
+                        "ok" if roi_contour is not None else "none",
+                    )
 
         return results, alarm_ids
 

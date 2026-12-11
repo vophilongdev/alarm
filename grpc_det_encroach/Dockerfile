@@ -8,9 +8,13 @@ WORKDIR /app
 COPY app/ /app/
 
 # Đóng gói ENV mặc định trực tiếp vào Image
-ENV GRPC_PORT=50060 \
+ENV NVIDIA_DRIVER_CAPABILITIES=all \
+    GRPC_PORT=50060 \
     USE_TENSORRT=true \
     DEVICE=auto \
+    FORCE_CPU_DECODE=false \
+    TARGET_FPS=2.0 \
+    DECODE_MAX_DIM=1280 \
     CONF_THRESHOLD=0.35 \
     BATCH_SIZE=8 \
     BATCH_TIMEOUT_MS=10 \
@@ -24,9 +28,7 @@ ENV GRPC_PORT=50060 \
     ALARM_COOLDOWN=60 \
     ALARM_TYPE=encroach \
     ALARM_SOURCE=grpc_det_encroach \
-    JPEG_QUALITY=60 \
-    SAVE_IMAGE_DIR=/app/images \
-    SAVE_JPEG_QUALITY=95
+    JPEG_QUALITY=60
 
 ARG PORT=50060
 EXPOSE ${PORT}
